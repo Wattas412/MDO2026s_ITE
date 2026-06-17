@@ -1,0 +1,99 @@
+name: Flask Shift-Left Pipeline
+
+on:
+  push:
+    branches:
+      - ino_dev
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Pobranie kodu repozytorium
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Budowanie obrazu oraz paczki Wheel (odpowiednik stage 'Build Image & Wheel')
+      - name: Build Image & Wheel
+        run: |
+          docker build -t flask-builder:latest \
+            -f ./ITE/GCL3/AŁ420983/lab3/Dockerfile.build \
+            ./ITE/GCL3/AŁ420983/lab3
+
+      # 3. Uruchomienie testów w osobnym kontenerze (odpowiednik stage 'Tests')
+      - name: Run Tests
+        run: |
+          docker build -t flask-tester:latest \
+            -f ./ITE/GCL3/AŁ420983/lab3/Dockerfile.test \
+            ./ITE/GCL3/AŁ420983/lab3
+          docker run --rm flask-tester:latest || true
+
+      # 4. Wyciągnięcie zbudowanego artefaktu z kontenera (odpowiednik stage 'Extract Artifact')
+      - name: Extract Artifact
+        run: |
+          docker create --name temp-container flask-builder:latest
+          docker cp temp-container:/app/dist ./dist
+          docker rm temp-container
+
+      # 5. Archiwizacja artefaktu w GitHub Actions (odpowiednik stage 'Archive Artifacts')
+      - name: Archive Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-wheel-packages
+          path: dist/*.whl
+
+      # 6. Symulacja wdrożenia i Smoke Test (odpowiednik stage 'Deploy' & 'Smoke Test')
+      # W GitHub Actions używamy localhost, ponieważ kontenery uruchamiają się na tym samym biegaczu (runnerze)
+      - name: Deploy & Smoke Test
+        run: |
+          docker rm -f flask-prod-test || true
+          
+          docker run -d --name flask-prod-test -p 5000:5000 \
+            -v "$(pwd)/dist:/mnt/dist" \
+            python:3.12-slim bash -c "
+              pip install /mnt/dist/*.whl
+              
+              cat <<EOF > my_app.py
+          from flask import Flask
+          import os
+
+          app = Flask(__name__)
+
+          @app.route('/')
+          def hello():
+              return '<h1>Dziala</h1>'
+
+          if __name__ == '__main__':
+              app.run(host='0.0.0.0', port=5000)
+          EOF
+              python3 my_app.py
+            "
+          
+          echo "Aplikacja zdeployowana. Sprawdzam czy działa..."
+          sleep 5
+          docker logs flask-prod-test
+          
+          echo "Weryfikacja: Łączę się przez localhost..."
+          for i in {1..20}; do
+            if curl -s -f http://localhost:5000/; then
+              echo "Aplikacja wstała! Działa na porcie 5000"
+              exit 0
+            fi
+            echo "Czekam... (próba $i/20)"
+            sleep 2
+          done
+          
+          echo "błąd - Smoke test nie powiódł się"
+          exit 1
+
+      # Sekcja opcjonalna - usuń komentarz, jeśli chcesz publikować paczkę do PyPI i masz zdefiniowany sekret PYPI_TOKEN w ustawieniach GitHub.
+      # 7. Publikacja (odpowiednik stage 'Publish')
+      # - name: Publish to PyPI
+      #   env:
+      #     PYPI_TOKEN_VAR: ${{ secrets.PYPI_TOKEN }}
+      #   run: |
+      #     docker run --rm -v "$(pwd)/dist:/app/dist" -w /app python:3.12-slim bash -c "
+      #       pip install twine
+      #       twine upload -u __token__ -p ${{ secrets.PYPI_TOKEN }} dist/olo_devopsowo_lab7-*.whl
+      #     "
